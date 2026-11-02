@@ -1,0 +1,4 @@
+server
+log_file.txt
+*.o
+.vscode/
