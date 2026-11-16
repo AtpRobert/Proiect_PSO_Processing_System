@@ -8,3 +8,6 @@ cmake-build-*/
 __pycache__/
 .idea/
 .vscode/
+
+server
+log_file.txt
