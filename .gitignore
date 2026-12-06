@@ -11,3 +11,6 @@ __pycache__/
 
 server
 log_file.txt
+pso_jobs_*.json
+pso_jobs_*.json.tmp
+pso_jobs_*.json.lock
