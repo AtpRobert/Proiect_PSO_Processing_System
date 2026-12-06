@@ -59,10 +59,10 @@ while true; do
             run_client jobs
             ;;
         3)
-            printf 'Tip job (sleep, sum, uppercase, fibonacci): '
+            printf 'Calcul: sum, fibonacci, factorial, prime, sort\nText: uppercase, lowercase, word_count\nTemporizare: sleep\n\nTip job: '
             read -r job_type
             case "$job_type" in
-                sleep|sum|uppercase|fibonacci) ;;
+                sleep|sum|uppercase|fibonacci|factorial|prime|lowercase|word_count|sort) ;;
                 *)
                     printf 'Tip de job necunoscut.\n'
                     continue
