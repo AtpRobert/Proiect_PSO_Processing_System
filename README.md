@@ -167,6 +167,11 @@ Toate comenzile acceptă opțional `--host IP --port PORT` **înainte** de subco
 ./build/pso_client submit sleep 10
 ./build/pso_client submit sum '1,2,3,4'
 ./build/pso_client submit uppercase 'hello linux'
+./build/pso_client submit lowercase 'HELLO Linux'
+./build/pso_client submit word_count 'un exemplu simplu'
+./build/pso_client submit sort '7,-2,4,7'
+./build/pso_client submit factorial 10
+./build/pso_client submit prime 97
 ./build/pso_client submit fibonacci 40
 
 # Prioritate: -100..100 (valoarea mai mare = prioritate mai mare)
@@ -204,7 +209,22 @@ O sarcină cu prioritatea `10` este selectată înaintea uneia cu prioritatea `2
 - `queued` → `cancelled` imediat.
 - `assigned` → `cancelled` imediat, înainte de preluarea jobului (există o mică fereastră de concurență în care agentul l-ar putea fi preluat deja).
 - `running` → `cancelling`; la următorul heartbeat agentul primește `cancel: true`, întrerupe cooperativ execuția și raportează `cancelled`.
-- Când nu mai există heartbeat, agentul devine `down` și jobul neterminat este repus în coadă. **Aceasta este o politică de tip at-least-once:** în caz de pierdere a comunicației, aceeași sarcină poate fi repetată. Folosește joburi idempotente dacă extinzi executorul.
+- Când nu mai există heartbeat, agentul devine `down` și jobul neterminat poate fi repus în coadă în limita încercărilor. **Aceasta este o politică de tip at-least-once:** în caz de pierdere a comunicației, aceeași sarcină poate fi repetată. Folosește joburi idempotente dacă extinzi executorul.
+
+### Recuperarea sarcinilor
+
+Serverul salvează coada, rezultatele și numărul de încercări în `pso_jobs_50067.json` pentru portul implicit. Fișierul se află în directorul din care pornești serverul. Pentru a folosi aceeași coadă din directoare diferite, setează o cale absolută înainte de fiecare pornire.
+
+```bash
+export PSO_STATE_FILE="$HOME/pso_jobs.json"
+./build/pso_server --port 50067
+```
+
+Agentul încearcă să se înregistreze din nou dacă pierde legătura. Pauza dintre înregistrări crește de la o secundă până la zece secunde. Recompilează și repornește agenții când actualizezi tipurile de sarcini.
+
+La repornire, la pierderea agentului sau la o eroare de execuție, serverul poate redistribui sarcina unui agent compatibil. Execuția începe de la zero. Coloana `ATTEMPT` arată câte atribuiri au avut loc. După trei încercări nereușite, sarcina rămâne în starea `failed`. Sarcinile anulate rămân anulate. Rezultatele întârziate ale încercărilor anterioare sunt respinse.
+
+`factorial` acceptă valori de la 0 la 20, iar `prime` verifică numere între 0 și 2147483647. `sort` ordonează crescător cel mult 1000 de întregi separați prin virgulă. `lowercase` transformă literele ASCII, iar `word_count` numără grupurile de caractere separate prin spații albe.
 
 ## Test automat
 
@@ -249,8 +269,6 @@ PSO_Distributed_Job_System/
 
 Acesta este un **prototip didactic funcțional**, nu un orchestrator de producție:
 
-- Nu persistă joburile pe disc: la repornirea serverului istoricul și coada se pierd.
-- Un agent termină procesul dacă pierde serverul; pentru reconnect automat, trebuie adăugat un mecanism de reînregistrare și retry.
 - Schedulerul este simplu, iar execuția se face câte un job/agent; nu oferă rezervare efectivă a resurselor.
 - Heartbeat-ul raportează un indicator simplificat de încărcare (`0`/`100`), nu utilizarea măsurată a CPU-ului.
 - Nu există TLS, utilizatori, ACL sau limitare de rată; autentificarea prin cheie comună este adecvată doar pentru demonstrații pe o rețea de încredere.
