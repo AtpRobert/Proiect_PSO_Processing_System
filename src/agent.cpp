@@ -93,6 +93,48 @@ void run_job(Work* work, std::string type, std::string payload) {
                 }
             }
             work->progress = 100;
+        } else if (type == "factorial" || type == "prime") {
+            std::size_t end = 0;
+            const auto n = std::stoll(payload, &end);
+            if (end != payload.size() || n < 0 || n > (type == "factorial" ? 20 : 2147483647))
+                throw std::runtime_error("number outside supported range");
+            if (type == "factorial") {
+                unsigned long long value = 1;
+                for (int i = 2; i <= n; ++i) value *= i;
+                work->result = std::to_string(value);
+            } else {
+                bool prime = n >= 2;
+                for (long long i = 2; prime && i * i <= n; ++i) prime = n % i != 0;
+                work->result = prime ? "true" : "false";
+            }
+        } else if (type == "lowercase") {
+            if (payload.size() > 4096) throw std::runtime_error("input too long");
+            work->result = payload;
+            for (char& c : work->result)
+                if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        } else if (type == "word_count") {
+            std::istringstream input(payload);
+            std::string word;
+            int count = 0;
+            while (input >> word) ++count;
+            work->result = std::to_string(count);
+        } else if (type == "sort") {
+            std::istringstream input(payload);
+            std::vector<long long> numbers;
+            long long value;
+            while (true) {
+                if (!(input >> value) || numbers.size() >= 1000)
+                    throw std::runtime_error("expected up to 1000 comma-separated integers");
+                numbers.push_back(value);
+                input >> std::ws;
+                if (input.eof()) break;
+                if (input.get() != ',') throw std::runtime_error("expected comma");
+            }
+            std::sort(numbers.begin(), numbers.end());
+            for (auto number : numbers) {
+                if (!work->result.empty()) work->result += ',';
+                work->result += std::to_string(number);
+            }
         } else if (type == "fibonacci") {
             const int index = std::stoi(payload);
             if (index < 0 || index > 90) {
@@ -210,128 +252,133 @@ int Agent::run_worker() {
     }
     registration.add_child("tags", arr(tag_list));
 
-    int agent_id = -1;
-    try {
-        const auto response =
-            rpc(host_, static_cast<uint16_t>(port_), registration);
-        if (response.get<std::string>("status", "") != "ok") {
-            throw std::runtime_error(
-                response.get<std::string>("error", "registration denied"));
-        }
-        agent_id = response.get<int>("agent_id");
-    } catch (const std::exception& exception) {
-        std::cerr << "[agent] registration error: " << exception.what() << '\n';
-        return 1;
-    }
-
-    std::cout << "[agent] registered #" << agent_id << " (" << name_
-              << ") with " << cpu_count() << " CPU cores, " << ram_mb()
-              << " MB RAM\n";
-
-    Work work;
-    int job_id = -1;
-    int attempt = -1;
-    auto next_heartbeat = std::chrono::steady_clock::now();
-
+    int delay = 1000;
     while (alive) {
+        int agent_id = -1;
         try {
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= next_heartbeat) {
-                Json heartbeat;
-                heartbeat.put("action", "Heartbeat");
-                heartbeat.put("agent_id", agent_id);
-                heartbeat.put("job_id", job_id);
-                heartbeat.put("attempt", attempt);
-                heartbeat.put("progress", work.progress.load());
-                heartbeat.put("load", job_id > 0 ? 100 : 0);
-                heartbeat.put("running", job_id > 0);
-
-                const auto response =
-                    rpc(host_, static_cast<uint16_t>(port_), heartbeat);
-                if (response.get<std::string>("status", "") != "ok") {
-                    throw std::runtime_error(
-                        response.get<std::string>("error", "heartbeat rejected"));
-                }
-                if (response.get<bool>("cancel", false)) {
-                    work.cancel = true;
-                }
-                next_heartbeat =
-                    now + std::chrono::seconds(heartbeat_seconds_);
+            const auto response =
+                rpc(host_, static_cast<uint16_t>(port_), registration);
+            if (response.get<std::string>("status", "") != "ok") {
+                throw std::runtime_error(
+                    response.get<std::string>("error", "registration denied"));
             }
-
-            if (job_id > 0 && work.done) {
-                if (work.thread.joinable()) {
-                    work.thread.join();
-                }
-
-                Json result;
-                result.put("action", "JobResult");
-                result.put("agent_id", agent_id);
-                result.put("job_id", job_id);
-                result.put("attempt", attempt);
-                result.put("state", work.state);
-                result.put("result", work.result);
-                result.put("error", work.error);
-
-                const auto response =
-                    rpc(host_, static_cast<uint16_t>(port_), result);
-                std::cout << "[agent] job #" << job_id << " -> " << work.state
-                          << (work.error.empty() ? "" : " (" + work.error + ")")
-                          << '\n';
-                if (response.get<std::string>("status", "") == "error") {
-                    std::cerr << "[agent] server: "
-                              << response.get<std::string>("error", "") << '\n';
-                }
-
-                job_id = -1;
-                attempt = -1;
-                work.cancel = false;
-                work.done = false;
-                work.progress = 0;
-                work.state = "finished";
-                work.result.clear();
-                work.error.clear();
-            }
-
-            if (job_id < 0) {
-                Json request;
-                request.put("action", "GetAssignment");
-                request.put("agent_id", agent_id);
-
-                const auto response =
-                    rpc(host_, static_cast<uint16_t>(port_), request);
-                const auto status = response.get<std::string>("status", "");
-                if (status == "error") {
-                    throw std::runtime_error(
-                        response.get<std::string>("error", "assignment rejected"));
-                }
-
-                if (status == "job") {
-                    job_id = response.get<int>("job_id");
-                    attempt = response.get<int>("attempt");
-                    const auto type = response.get<std::string>("type");
-                    const auto payload = response.get<std::string>("payload");
-
-                    std::cout << "[agent] starting job #" << job_id << " ("
-                              << type << ", attempt " << attempt << ")\n";
-                    work.thread =
-                        std::thread(run_job, &work, type, payload);
-                }
-            }
+            agent_id = response.get<int>("agent_id");
         } catch (const std::exception& exception) {
-            std::cerr << "[agent] connection error: " << exception.what()
-                      << '\n';
-            // Do not continue a job after losing contact with the server.
-            work.cancel = true;
-            break;
+            std::cerr << "[agent] registration error: " << exception.what() << '\n';
+            pause(delay);
+            delay = std::min(delay * 2, 10000);
+            continue;
         }
 
-        pause(250);
-    }
+        std::cout << "[agent] registered #" << agent_id << " (" << name_
+                  << ") with " << cpu_count() << " CPU cores, " << ram_mb()
+                  << " MB RAM\n";
 
-    work.cancel = true;
-    if (work.thread.joinable()) {
-        work.thread.join();
+        delay = 1000;
+        Work work;
+        int job_id = -1;
+        int attempt = -1;
+        auto next_heartbeat = std::chrono::steady_clock::now();
+
+        while (alive) {
+            try {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= next_heartbeat) {
+                    Json heartbeat;
+                    heartbeat.put("action", "Heartbeat");
+                    heartbeat.put("agent_id", agent_id);
+                    heartbeat.put("job_id", job_id);
+                    heartbeat.put("attempt", attempt);
+                    heartbeat.put("progress", work.progress.load());
+                    heartbeat.put("load", job_id > 0 ? 100 : 0);
+                    heartbeat.put("running", job_id > 0);
+
+                    const auto response =
+                        rpc(host_, static_cast<uint16_t>(port_), heartbeat);
+                    if (response.get<std::string>("status", "") != "ok") {
+                        throw std::runtime_error(
+                            response.get<std::string>("error", "heartbeat rejected"));
+                    }
+                    if (response.get<bool>("cancel", false)) {
+                        work.cancel = true;
+                    }
+                    next_heartbeat =
+                        now + std::chrono::seconds(heartbeat_seconds_);
+                }
+
+                if (job_id > 0 && work.done) {
+                    if (work.thread.joinable()) {
+                        work.thread.join();
+                    }
+
+                    Json result;
+                    result.put("action", "JobResult");
+                    result.put("agent_id", agent_id);
+                    result.put("job_id", job_id);
+                    result.put("attempt", attempt);
+                    result.put("state", work.state);
+                    result.put("result", work.result);
+                    result.put("error", work.error);
+
+                    const auto response =
+                        rpc(host_, static_cast<uint16_t>(port_), result);
+                    std::cout << "[agent] job #" << job_id << " -> " << work.state
+                              << (work.error.empty() ? "" : " (" + work.error + ")")
+                              << '\n';
+                    if (response.get<std::string>("status", "") == "error") {
+                        throw std::runtime_error(response.get<std::string>("error", "result rejected"));
+                    }
+
+                    job_id = -1;
+                    attempt = -1;
+                    work.cancel = false;
+                    work.done = false;
+                    work.progress = 0;
+                    work.state = "finished";
+                    work.result.clear();
+                    work.error.clear();
+                }
+
+                if (job_id < 0) {
+                    Json request;
+                    request.put("action", "GetAssignment");
+                    request.put("agent_id", agent_id);
+
+                    const auto response =
+                        rpc(host_, static_cast<uint16_t>(port_), request);
+                    const auto status = response.get<std::string>("status", "");
+                    if (status == "error") {
+                        throw std::runtime_error(
+                            response.get<std::string>("error", "assignment rejected"));
+                    }
+
+                    if (status == "job") {
+                        job_id = response.get<int>("job_id");
+                        attempt = response.get<int>("attempt");
+                        const auto type = response.get<std::string>("type");
+                        const auto payload = response.get<std::string>("payload");
+
+                        std::cout << "[agent] starting job #" << job_id << " ("
+                                  << type << ", attempt " << attempt << ")\n";
+                        work.thread =
+                            std::thread(run_job, &work, type, payload);
+                    }
+                }
+            } catch (const std::exception& exception) {
+                std::cerr << "[agent] connection error: " << exception.what()
+                          << '\n';
+                work.cancel = true;
+                break;
+            }
+
+            pause(250);
+        }
+
+        work.cancel = true;
+        if (work.thread.joinable()) {
+            work.thread.join();
+        }
+        if (alive) pause(delay);
     }
     std::cout << "[agent] stopped\n";
     return 0;
