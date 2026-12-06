@@ -222,7 +222,7 @@ export PSO_STATE_FILE="$HOME/pso_jobs.json"
 
 Agentul încearcă să se înregistreze din nou dacă pierde legătura. Pauza dintre înregistrări crește de la o secundă până la zece secunde. Recompilează și repornește agenții când actualizezi tipurile de sarcini.
 
-La repornire, la pierderea agentului sau la o eroare de execuție, serverul poate redistribui sarcina unui agent compatibil. Execuția începe de la zero. Coloana `ATTEMPT` arată câte atribuiri au avut loc. După trei încercări nereușite, sarcina rămâne în starea `failed`. Sarcinile anulate rămân anulate. Rezultatele întârziate ale încercărilor anterioare sunt respinse.
+La repornire, la pierderea agentului sau la o eroare de execuție, serverul poate redistribui sarcina unui agent compatibil. O atribuire expiră după trei minute, chiar dacă agentul încă trimite heartbeat. Execuția începe de la zero. Coloana `ATTEMPT` arată câte atribuiri au avut loc. După trei încercări nereușite, sarcina rămâne în starea `failed`. Sarcinile anulate rămân anulate. Rezultatele întârziate ale încercărilor anterioare sunt respinse.
 
 `factorial` acceptă valori de la 0 la 20, iar `prime` verifică numere între 0 și 2147483647. `sort` ordonează crescător cel mult 1000 de întregi separați prin virgulă. `lowercase` transformă literele ASCII, iar `word_count` numără grupurile de caractere separate prin spații albe.
 
@@ -234,7 +234,7 @@ După compilare:
 python3 tests/integration_test.py
 ```
 
-Testul pornește un server și un agent local, verifică autentificarea, înregistrarea, joburile, prioritățile, filtrarea după taguri, rezultatele, anularea și erorile de protocol, apoi închide procesele.
+Testul pornește un server și un agent local, verifică autentificarea, înregistrarea, joburile, prioritățile, filtrarea după taguri, rezultatele, anularea și erorile de protocol. Oprește forțat serverul și apoi agentul pentru a verifica recuperarea, apoi închide procesele.
 
 ## Structura proiectului
 
