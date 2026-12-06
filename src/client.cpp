@@ -20,7 +20,9 @@ Commands:
   jobs
   agents
   help
+Types: sleep, sum, uppercase, fibonacci, factorial, prime, lowercase, word_count, sort
 Examples:
+  pso_client submit sort '7,1,4'
   pso_client submit sleep 5 --priority 10
   pso_client submit sum '2,3,5' --tags math
   pso_client submit uppercase 'hello world'
@@ -77,7 +79,7 @@ void Client::print_agents(const Json& response) const {
 void Client::print_jobs(const Json& response) const {
     std::cout << std::left << std::setw(7) << "ID" << std::setw(13) << "STATE"
               << std::setw(12) << "TYPE" << std::setw(10) << "PRIORITY"
-              << std::setw(9) << "AGENT" << "PROGRESS\n";
+              << std::setw(9) << "AGENT" << std::setw(10) << "ATTEMPT" << "PROGRESS\n";
 
     const auto jobs = response.get_child_optional("jobs");
     if (!jobs) {
@@ -89,7 +91,8 @@ void Client::print_jobs(const Json& response) const {
         std::cout << std::setw(7) << get(job, "job_id") << std::setw(13)
                   << get(job, "state") << std::setw(12) << get(job, "type")
                   << std::setw(10) << get(job, "priority") << std::setw(9)
-                  << get(job, "agent_id") << get(job, "progress") << "%\n";
+                  << get(job, "agent_id") << std::setw(10) << get(job, "attempt")
+                  << get(job, "progress") << "%\n";
     }
 }
 
