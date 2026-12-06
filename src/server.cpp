@@ -62,6 +62,7 @@ struct Agent {
     std::string name;
     std::string state = "ready";
     std::vector<std::string> tags;
+    Clock::time_point assigned_at;
     Clock::time_point last_seen = Clock::now();
 };
 
@@ -218,6 +219,7 @@ class Service {
             dirty_ = true;
             ++best_job->attempt;
             best_job->progress = 0;
+            agent.assigned_at = Clock::now();
             agent.job_id = best_job->id;
             agent.state = "busy";
 
@@ -234,8 +236,10 @@ class Service {
                 std::chrono::duration_cast<std::chrono::seconds>(
                     now - agent.last_seen)
                     .count();
+            const bool expired = agent.job_id > 0 &&
+                now - agent.assigned_at >= std::chrono::minutes(3);
             if (agent.state == "down" ||
-                inactive_seconds < timeout_seconds_) {
+                (!expired && inactive_seconds < timeout_seconds_)) {
                 continue;
             }
 
@@ -243,7 +247,7 @@ class Service {
             agent.state = "down";
             if (agent.job_id > 0) {
                 auto& job = jobs_.at(agent.job_id);
-                if (job.assigned_agent == agent_id) retry(job, "Agent disconnected");
+                if (job.assigned_agent == agent_id) retry(job, expired ? "Execution timed out" : "Agent disconnected");
                 agent.job_id = -1;
             }
         }
