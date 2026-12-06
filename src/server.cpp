@@ -2,6 +2,13 @@
 #include "common.h"
 #include "server.h"
 
+#include <cerrno>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -67,6 +74,104 @@ class Service {
     uint64_t sequence_ = 0;
     int timeout_seconds_;
 
+    bool dirty_ = false;
+    std::string path_;
+    int lock_fd_ = -1;
+
+    void retry(Job& job, const std::string& reason) {
+        dirty_ = true;
+        job.assigned_agent = -1;
+        job.progress = 0;
+        job.result.clear();
+        if (job.state == "cancelling") {
+            job.state = "cancelled";
+            job.error.clear();
+            return;
+        }
+        job.error = reason;
+        job.state = job.attempt < 3 ? "queued" : "failed";
+        if (job.state == "queued") job.sequence = ++sequence_;
+    }
+
+    void save() {
+        if (!dirty_) return;
+        try {
+            Json root, rows;
+            root.put("next_agent", next_agent_id_);
+            for (const auto& entry : jobs_) {
+                const Job& job = entry.second;
+                Json row = job_json(job);
+                row.put("payload", job.payload);
+                row.put("sequence", job.sequence);
+                row.put("min_cpu", job.min_cpu);
+                row.put("min_ram_mb", job.min_ram_mb);
+                row.add_child("tags", arr(job.required_tags));
+                rows.push_back({"", row});
+            }
+            root.add_child("jobs", rows);
+            const auto bytes = dump(root);
+            const auto tmp = path_ + ".tmp";
+            int fd = open(tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW, 0600);
+            if (fd < 0) throw std::runtime_error("open failed");
+            size_t offset = 0;
+            while (offset < bytes.size()) {
+                auto n = write(fd, bytes.data() + offset, bytes.size() - offset);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                offset += n;
+            }
+            bool ok = offset == bytes.size() && fsync(fd) == 0;
+            if (close(fd) || !ok || rename(tmp.c_str(), path_.c_str()))
+                throw std::runtime_error("snapshot failed");
+            auto parent = std::filesystem::path(path_).parent_path();
+            int dir = open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY);
+            if (dir < 0 || fsync(dir) || close(dir)) throw std::runtime_error("directory sync failed");
+            dirty_ = false;
+        } catch (const std::exception& e) {
+            std::cerr << path_ << ": " << e.what() << std::endl;
+            std::_Exit(EXIT_FAILURE);
+        }
+    }
+
+    void restore() {
+        lock_fd_ = open((path_ + ".lock").c_str(), O_CREAT | O_RDWR, 0600);
+        if (lock_fd_ < 0 || flock(lock_fd_, LOCK_EX | LOCK_NB))
+            throw std::runtime_error("Cannot lock " + path_);
+        if (!std::filesystem::exists(path_)) return;
+        std::ifstream input(path_);
+        std::ostringstream bytes;
+        bytes << input.rdbuf();
+        auto root = parse(bytes.str());
+        next_agent_id_ = root.get<int>("next_agent");
+        for (const auto& entry : root.get_child("jobs")) {
+            const auto& row = entry.second;
+            Job job;
+            job.id = row.get<decltype(job.id)>("job_id");
+            job.assigned_agent = row.get<decltype(job.assigned_agent)>("agent_id");
+            job.priority = row.get<decltype(job.priority)>("priority");
+            job.attempt = row.get<decltype(job.attempt)>("attempt");
+            job.min_cpu = row.get<decltype(job.min_cpu)>("min_cpu");
+            job.min_ram_mb = row.get<decltype(job.min_ram_mb)>("min_ram_mb");
+            job.sequence = row.get<decltype(job.sequence)>("sequence");
+            job.type = row.get<decltype(job.type)>("type");
+            job.payload = row.get<decltype(job.payload)>("payload");
+            job.state = row.get<decltype(job.state)>("state");
+            job.result = row.get<decltype(job.result)>("result");
+            job.error = row.get<decltype(job.error)>("error");
+            job.progress = row.get<decltype(job.progress)>("progress");
+            job.required_tags = tags(row);
+            sequence_ = std::max(sequence_, job.sequence);
+            next_job_id_ = std::max(next_job_id_, job.id + 1);
+            if (!jobs_.emplace(job.id, job).second) throw std::runtime_error("Duplicate job");
+        }
+        for (auto& entry : jobs_) {
+            auto& job = entry.second;
+            if (job.state == "assigned" || job.state == "running" || job.state == "cancelling")
+                retry(job, "Server restarted");
+        }
+        save();
+    }
+
     bool eligible(const Job& job, const Agent& agent) const {
         if (agent.state != "ready" || agent.cpu < job.min_cpu ||
             agent.ram_mb < job.min_ram_mb) {
@@ -110,6 +215,7 @@ class Service {
 
             best_job->state = "assigned";
             best_job->assigned_agent = agent_id;
+            dirty_ = true;
             ++best_job->attempt;
             best_job->progress = 0;
             agent.job_id = best_job->id;
@@ -137,13 +243,7 @@ class Service {
             agent.state = "down";
             if (agent.job_id > 0) {
                 auto& job = jobs_.at(agent.job_id);
-                if (job.assigned_agent == agent_id &&
-                    (job.state == "assigned" || job.state == "running")) {
-                    job.state = "queued";
-                    job.assigned_agent = -1;
-                    job.progress = 0;
-                    job.sequence = ++sequence_;
-                }
+                if (job.assigned_agent == agent_id) retry(job, "Agent disconnected");
                 agent.job_id = -1;
             }
         }
@@ -166,12 +266,22 @@ class Service {
     }
 
 public:
-    explicit Service(int timeout_seconds)
-        : timeout_seconds_(timeout_seconds) {}
+    Service(int timeout_seconds, int port) : timeout_seconds_(timeout_seconds) {
+        const char* file = std::getenv("PSO_STATE_FILE");
+        path_ = file && *file ? file : "pso_jobs_" + std::to_string(port) + ".json";
+        restore();
+    }
+
+    ~Service() { close(lock_fd_); }
 
     Json handle(const Json& request) {
         std::lock_guard<std::mutex> lock(mutex_);
+        auto result = dispatch(request);
+        save();
+        return result;
+    }
 
+    Json dispatch(const Json& request) {
         if (!token().empty() &&
             request.get<std::string>("token", "") != token()) {
             return error("Unauthorized: wrong or missing PSO_TOKEN");
@@ -185,6 +295,7 @@ public:
             }
 
             Agent agent;
+            dirty_ = true;
             agent.id = next_agent_id_++;
             agent.name = name;
             agent.cpu = std::max(1, request.get<int>("cpu_cores", 1));
@@ -202,7 +313,12 @@ public:
         if (action == "DispatchJob") {
             const std::string type = request.get<std::string>("type", "sleep");
             if (type != "sleep" && type != "sum" && type != "uppercase" &&
-                type != "fibonacci") {
+                type != "fibonacci" &&
+                type != "factorial" &&
+                type != "prime" &&
+                type != "lowercase" &&
+                type != "word_count" &&
+                type != "sort") {
                 return error("Unknown job type");
             }
 
@@ -220,6 +336,7 @@ public:
                 return error("priority must be between -100 and 100");
             }
 
+            dirty_ = true;
             jobs_[job.id] = job;
             schedule();
 
@@ -249,6 +366,7 @@ public:
                 return error("Job already terminal");
             }
 
+            dirty_ = true;
             if (job.state == "queued") {
                 job.state = "cancelled";
             } else if (job.state == "assigned") {
@@ -324,6 +442,7 @@ public:
                     auto& job = job_entry->second;
                     cancel = job.state == "cancelling";
                     if (job.state == "assigned") {
+                        dirty_ = true;
                         job.state = "running";
                     }
                     if (job.state == "running") {
@@ -373,18 +492,20 @@ public:
                 job.state = "cancelled";
             } else if (job.state == "assigned" || job.state == "running") {
                 const auto state = request.get<std::string>("state", "failed");
-                job.state =
-                    (state == "finished" || state == "cancelled") ? state
-                                                                   : "failed";
+                job.state = state == "finished" ? state : "failed";
                 job.result = request.get<std::string>("result", "");
                 job.error = request.get<std::string>("error", "");
                 if (job.state == "finished") {
                     job.progress = 100;
+                    job.error.clear();
+                } else {
+                    retry(job, job.error.empty() ? "Execution interrupted" : job.error);
                 }
             } else {
                 return error("Result for terminal job ignored");
             }
 
+            dirty_ = true;
             agent.job_id = -1;
             agent.state = "ready";
             schedule();
@@ -397,6 +518,7 @@ public:
     void tick() {
         std::lock_guard<std::mutex> lock(mutex_);
         cleanup();
+        save();
     }
 };
 
@@ -445,7 +567,7 @@ public:
             return 1;
         }
 
-        Service service(timeout_seconds_);
+        auto service = std::make_shared<Service>(timeout_seconds_, port_);
         std::cout << "[server] listening at " << bind_address_ << ':' << port_
                   << " (LAN-ready)\n";
         if (token().empty()) {
@@ -456,7 +578,7 @@ public:
         std::thread watchdog([&service] {
             while (alive) {
                 std::this_thread::sleep_for(std::chrono::seconds(1));
-                service.tick();
+                service->tick();
             }
         });
 
@@ -475,7 +597,7 @@ public:
 
             const int client_socket = accept(server_socket, nullptr, nullptr);
             if (client_socket >= 0) {
-                std::thread(serve, client_socket, std::ref(service)).detach();
+                std::thread([client_socket, service] { serve(client_socket, *service); }).detach();
             }
         }
 
@@ -521,5 +643,10 @@ int main(int argc, char** argv) {
     }
 
     Server server(bind_address, port, timeout_seconds);
-    return server.run();
+    try {
+        return server.run();
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return 1;
+    }
 }
